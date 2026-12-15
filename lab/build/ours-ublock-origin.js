@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 222;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading (fork 0.1.0: live-archive fallback)');
+    console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading (fork 0.2.0: live first, live-archive fallback)');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -139,8 +139,11 @@ twitch-videoad.js text/javascript
         scope.ClientIntegrityHeader = null;
         scope.AuthorizationHeader = undefined;
         scope.SimulatedAdsDepth = 0;
-        scope.ArchiveFallback = 'first';// this fork: 'first' serves a break from the channel's live recording before any backup search; 'off' is upstream's behaviour (twitchAdSolutions_archiveFallback)
-        scope.ArchiveRestart = 'both';// experiment: when the player is restarted (pause and play) around the recording: 'both', 'exit' or 'none' (twitchAdSolutions_archiveRestart)
+        scope.ArchiveFallback = 'last';// this fork (twitchAdSolutions_archiveFallback): 'last' tries live backups first and plays the channel's live recording only while none is ad-free; 'first' plays the recording before any backup search; 'off' is upstream's behaviour
+        scope.ArchiveRestart = 'both';// experiment (twitchAdSolutions_archiveRestart): when the player is restarted (pause and play) around the recording: 'both', 'exit' or 'none'
+        scope.SignedInMobileBackups = true;// (twitchAdSolutions_signedInMobileBackups, 'false' to turn off): for a logged-in viewer, try site@android and site@ios with the login before upstream's signed-out list
+        scope.ArchiveSearchBudgetMs = 1200;// how long the first search of a break may run before the recording takes over
+        scope.ArchiveQuality = 'sticky';// (twitchAdSolutions_archiveQuality): 'sticky' keeps the pre-break quality on the recording, 'follow' gives the rung the player asks for
         scope.PlayerBufferingFix = true;// If true this will pause/play the player when it gets stuck buffering
         scope.PlayerBufferingDelay = 600;// How often should we check the player state (in milliseconds)
         scope.PlayerBufferingMinStallMs = 4000;// Since 68.5.125 / 715.0.86: the playhead must also have been frozen this long (wall time) before pause/play. 3 ticks at 600ms is ~1.2s, the length of an ordinary wait for the next low-latency segment at the live edge; on 2026-12-09 (6cyx) the pause/play fired twice on such waits, which a 2s sampler never saw as stalls, and each one sent the playhead back to 0 for 2s
@@ -193,10 +196,15 @@ twitch-videoad.js text/javascript
             EncodingsM3U8: encodingsM3u8,
             UsherParams: usherParams,
             Archive: null,// this fork: the channel's live recording (see archiveLookup)
-            ArchiveServing: false,// the player is on the recording for this break
+            ArchiveServing: false,// the player is on the recording
             ArchiveStartedAt: 0,
-            ArchiveMisses: 0,
-            AdSecondsLeft: -1,// this fork: seconds until the main stream's declared ad end, for the banner's countdown
+            ArchiveResolution: null,// the quality kept for this stay on the recording (archiveResolutionFor)
+            ArchiveLastResolution: null,// the variant polled on the last clean poll: the quality playing before a break
+            ArchiveCleanPolls: 0,
+            ArchiveShadowBusy: false,// a background search for a live source is running
+            ArchiveShadowAt: 0,
+            PollsServed: 0,// playlists handed to the player by processM3U8's normal exit: 0 means it has not started yet
+            AdSecondsLeft: -1,// seconds until the main stream's declared ad end, for the banner's countdown
             // Resolutions / URL map
             Urls: Object.create(null),// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
             ResolutionList: [],
@@ -541,6 +549,9 @@ twitch-videoad.js text/javascript
                     ${archiveWindow.toString()}
                     ${archiveLookup.toString()}
                     ${getArchivePlaylist.toString()}
+                    ${archiveResolutionFor.toString()}
+                    ${archiveEnter.toString()}
+                    ${archiveLeave.toString()}
                     const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
                     declareOptions(self);
                     if (!self.__tasPruneInterval) {
@@ -562,6 +573,8 @@ twitch-videoad.js text/javascript
                     CapturePlaylists = ${CapturePlaylists};
                     ArchiveFallback = ${JSON.stringify(ArchiveFallback)};
                     ArchiveRestart = ${JSON.stringify(ArchiveRestart)};
+                    ArchiveQuality = ${JSON.stringify(ArchiveQuality)};
+                    SignedInMobileBackups = ${SignedInMobileBackups};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
                     AuthorizationHeader = ${AuthorizationHeader ? JSON.stringify(AuthorizationHeader) : undefined};
@@ -2410,6 +2423,7 @@ twitch-videoad.js text/javascript
         if (!rawAdTags && !streamInfo.IsShowingAd && textStr.indexOf('#EXTINF') !== -1) {
             streamInfo.LastCleanNativeM3U8 = textStr;
             streamInfo.LastCleanNativePlaylistAt = Date.now();
+            if (streamInfo.Urls[url]) { streamInfo.ArchiveLastResolution = streamInfo.Urls[url]; streamInfo.ArchiveCleanPolls++; }
         }
         // EarlyAdRelease: a main playlist released during the break stays released after it. Twitch
         // keeps the ad block for ~15 more polls, and serving those raw would lower MEDIA-SEQUENCE
@@ -2608,33 +2622,30 @@ twitch-videoad.js text/javascript
                 const mainEdgeNow = getPlaylistEdgeMs(textStr);
                 streamInfo.AdSecondsLeft = adEndAt > 0 && mainEdgeNow > 0 && adEndAt - mainEdgeNow < 600000 ? Math.max(0, (adEndAt - mainEdgeNow) / 1000) : -1;
             }
-            if (ArchiveFallback !== 'off' && !isEnhanced && !streamInfo.IsUsingModifiedM3U8 && !streamInfo.NumStrippedAdSegments && !streamInfo.LastCommittedBackupPlayerType) {
+            const archiveMainText = textStr;// the backup search below replaces textStr
+            const archiveUsable = ArchiveFallback !== 'off' && !isEnhanced && !streamInfo.IsUsingModifiedM3U8;// HEVC/AV1 streams keep upstream's path for now
+            // A shadow run is this function called again by the block below, off the player's
+            // request: it carries on upstream's search for a live source while the player is
+            // on the recording, and its returned playlist is thrown away.
+            const archiveShadow = arguments[3] === true;
+            if (archiveUsable && !archiveShadow && (streamInfo.ArchiveServing || (ArchiveFallback === 'first' && !streamInfo.NumStrippedAdSegments && !streamInfo.LastCommittedBackupPlayerType))) {
                 const archiveAskedAt = Date.now();
-                const archiveText = await getArchivePlaylist(streamInfo, textStr, currentResolution, realFetch);
+                const archiveText = await getArchivePlaylist(streamInfo, archiveMainText, archiveResolutionFor(streamInfo, currentResolution), realFetch);
                 if (archiveText && streamInfo.IsShowingAd) {
-                    if (!streamInfo.ArchiveServing) {
-                        streamInfo.ArchiveServing = true;
-                        streamInfo.ArchiveMisses = 0;
-                        streamInfo.ArchiveStartedAt = Date.now();
-                        const wasPlaying = streamInfo.LastCleanNativePlaylistAt > 0;
-                        console.log('[AD DEBUG] Blocking' + (streamInfo.IsMidroll ? ' midroll ' : ' ') + 'ads (archive) — serving the live recording, ready in ' + (Date.now() - archiveAskedAt) + 'ms' + (wasPlaying ? ', ' + (ArchiveRestart === 'both' ? 'restarting the player onto it' : 'no restart (ArchiveRestart = ' + ArchiveRestart + ')') : ', the player starts on it'));
-                        // The recording runs a few seconds behind and its segments do not end where the player's last one did.
-                        if (wasPlaying && ArchiveRestart === 'both') { postMessage({ key: 'PauseResumePlayer' }); }
+                    archiveEnter(streamInfo, 'tried before any live source (ArchiveFallback = first), ready in ' + (Date.now() - archiveAskedAt) + 'ms');
+                    // The player gets the recording at once. A search takes up to 4s, and a player
+                    // that has just been restarted has nothing buffered to wait with.
+                    if (ArchiveFallback === 'last' && !streamInfo.ArchiveShadowBusy && Date.now() - streamInfo.ArchiveShadowAt >= 2000) {
+                        streamInfo.ArchiveShadowBusy = true;
+                        streamInfo.ArchiveShadowAt = Date.now();
+                        processM3U8(url, archiveMainText, realFetch, true).catch((err) => {
+                            console.log('[AD DEBUG] Archive: the background search for a live source failed (' + (err && err.message ? err.message : err) + ')');
+                        }).finally(() => { streamInfo.ArchiveShadowBusy = false; });
                     }
-                    postMessage({ key: 'UpdateAdBlockBanner', isMidroll: streamInfo.IsMidroll, hasAds: streamInfo.IsShowingAd, isStrippingAdSegments: false, numStrippedAdSegments: 0, activeBackupPlayerType: 'archive' });
+                    postMessage({ key: 'UpdateAdBlockBanner', isMidroll: streamInfo.IsMidroll, hasAds: true, isStrippingAdSegments: false, numStrippedAdSegments: 0, activeBackupPlayerType: 'archive' });
                     return archiveText;
                 }
-                if (streamInfo.ArchiveServing && streamInfo.IsShowingAd && streamInfo.Archive && streamInfo.Archive.state === 'ready' && (streamInfo.ArchiveMisses = (streamInfo.ArchiveMisses || 0) + 1) <= 4) {
-                    // One read that failed is not the recording gone: an empty poll makes the player ask again in a moment.
-                    await new Promise((resolve) => setTimeout(resolve, 400));
-                    const archiveRetry = await getArchivePlaylist(streamInfo, textStr, currentResolution, realFetch);
-                    if (archiveRetry && streamInfo.IsShowingAd) { streamInfo.ArchiveMisses = 0; return archiveRetry; }
-                }
-                if (streamInfo.ArchiveServing) {
-                    streamInfo.ArchiveServing = false;
-                    if (streamInfo.Archive) { streamInfo.Archive.base = null; streamInfo.Archive.newest = null; }
-                    console.log('[AD DEBUG] Archive: lost the recording ' + ((Date.now() - streamInfo.ArchiveStartedAt) / 1000).toFixed(1) + 's into serving it — continuing this break with the backup search');
-                }
+                archiveLeave(streamInfo, 'lost the recording, continuing this break with the backup search,', false);
             }
             // Post-ad reload-loop guard: at end of break, IsUsingModifiedM3U8 is reset to false.
             // If post-ad continuation markers arrive within ~8s, the next ad-detect fires the
@@ -2779,6 +2790,9 @@ twitch-videoad.js text/javascript
             // autoplay only kicks in when they're all ad-laden. Keeps Source quality when
             // available while guaranteeing a clean backup for heavy SSAI breaks.
             const playerTypesToTry = PreferLowQualityBackup ? [...BackupPlayerTypes, 'autoplay'] : [...BackupPlayerTypes];
+            if (SignedInMobileBackups && typeof AuthorizationHeader === 'string' && /^OAuth [a-z0-9]{20,}$/i.test(AuthorizationHeader)) {
+                playerTypesToTry.unshift('site-android@login', 'site-ios@login');// only for a logged-in page: signed out they would repeat site-IOS
+            }
             // Roll-type gate: drop preroll-only candidates on a midroll. Runs before the pinned-
             // type reorder below, which would otherwise splice a dropped candidate back in, and
             // iterates backwards because it splices.
@@ -2964,6 +2978,10 @@ twitch-videoad.js text/javascript
             if (holdingMain) { playerTypesToTry.length = 0; }
             let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
+                if (archiveUsable && ArchiveFallback === 'last' && !streamInfo.ArchiveServing && !holdingLastResort && playerTypeIndex > 0 && Date.now() - backupSearchStart > ArchiveSearchBudgetMs && streamInfo.Archive && streamInfo.Archive.state === 'ready') {
+                    console.log('[AD DEBUG] Archive: no ad-free live source after ' + (Date.now() - backupSearchStart) + 'ms and ' + playerTypeIndex + ' type(s) — the recording takes over while the search goes on');
+                    break;
+                }
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
@@ -3416,6 +3434,26 @@ twitch-videoad.js text/javascript
                 if (!(streamInfo.MainHeldForAdsAt > 0)) { console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', ')); }
             }
             // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
+            if (archiveUsable && ArchiveFallback === 'last' && streamInfo.IsShowingAd) {
+                const liveSourceClean = !!backupM3u8 && !backupCommitHasAds && SimulatedAdsDepth < 90;// simulateAds(90+) stands for "every backup has ads"
+                if (archiveShadow) {
+                    // The next request from the player takes the normal path and is served the backup.
+                    if (liveSourceClean) { archiveLeave(streamInfo, 'the ' + backupPlayerType + ' live backup is ad-free, moving to it', true); }
+                    return textStr;
+                }
+                if (!liveSourceClean) {
+                    const archiveAskedAt = Date.now();
+                    const archiveText = await getArchivePlaylist(streamInfo, archiveMainText, archiveResolutionFor(streamInfo, currentResolution), realFetch);
+                    if (archiveText && streamInfo.IsShowingAd) {
+                        archiveEnter(streamInfo, 'no ad-free live source (' + (streamInfo.LoggedBackupAdsByType ? streamInfo.LoggedBackupAdsByType.size : 0) + ' backup type(s) had ads), ready in ' + (Date.now() - archiveAskedAt) + 'ms');
+                        postMessage({ key: 'UpdateAdBlockBanner', isMidroll: streamInfo.IsMidroll, hasAds: true, isStrippingAdSegments: false, numStrippedAdSegments: 0, activeBackupPlayerType: 'archive' });
+                        return archiveText;
+                    }
+                    archiveLeave(streamInfo, 'lost the recording, the ad is blanked until a source is ad-free,', false);
+                } else {
+                    archiveLeave(streamInfo, 'the ' + backupPlayerType + ' live backup is ad-free, moving to it', true);
+                }
+            }
             const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8;
             if (IsAdStrippingEnabled || stripEnhanced) {
                 if (EarlyAdRelease && backupM3u8 && textStr === backupM3u8 && backupPlayerType) {
@@ -3651,8 +3689,10 @@ twitch-videoad.js text/javascript
                     streamInfo.ConsecutiveZeroStripBreaks = 0;
                 }
                 const archiveServedThisBreak = !!streamInfo.ArchiveServing;
-                streamInfo.ArchiveServing = false;
-                if (streamInfo.Archive) { streamInfo.Archive.base = null; streamInfo.Archive.newest = null; }
+                if (archiveServedThisBreak && hadStrippedSegments) {
+                    // Upstream's reload decision below does not know the player is on the recording.
+                    archiveLeave(streamInfo, 'break over', true);
+                }
                 streamInfo.IsShowingAd = false;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
@@ -3717,8 +3757,8 @@ twitch-videoad.js text/javascript
                     // For autoplay (360p) specifically, the reload also restores Source
                     // quality (autoplay-scoped token only serves 360p variant ladder).
                     if (archiveServedThisBreak) {
-                        console.log('[AD DEBUG] Archive: break over after ' + ((Date.now() - streamInfo.ArchiveStartedAt) / 1000).toFixed(1) + 's on the recording — restarting the player onto the live playlist');
-                        if (ArchiveRestart !== 'none') { postMessage({ key: 'PauseResumePlayer' }); }
+                        // A restart, not upstream's reload chain: a reload is a new session, which Twitch can give its own ad.
+                        archiveLeave(streamInfo, 'break over, back to the live playlist', true);
                     } else if (streamInfo.LastCommittedBackupPlayerType && skipReloadAfterRelease) {
                         console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
                         postMessage({ key: 'EarlyReleaseReloadSkipped', backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
@@ -3803,12 +3843,13 @@ twitch-videoad.js text/javascript
             }
         }
         if (streamInfo.IsShowingAd && streamInfo.ArchiveServing && !haveAdTags) {
-            const archiveTail = await getArchivePlaylist(streamInfo, textStr, streamInfo.Urls[url], realFetch);
+            const archiveTail = await getArchivePlaylist(streamInfo, textStr, archiveResolutionFor(streamInfo, streamInfo.Urls[url]), realFetch);
             if (archiveTail && streamInfo.IsShowingAd) {
                 postMessage({ key: 'UpdateAdBlockBanner', isMidroll: streamInfo.IsMidroll, hasAds: true, isStrippingAdSegments: false, numStrippedAdSegments: 0, activeBackupPlayerType: 'archive' });
                 return archiveTail;
             }
         }
+        streamInfo.PollsServed++;
         postMessage({
             key: 'UpdateAdBlockBanner',
             isMidroll: streamInfo.IsMidroll,
@@ -3826,7 +3867,7 @@ twitch-videoad.js text/javascript
     // while the broadcast runs. Its playlist lists no stitched ad, its segments carry the live
     // stream's timestamps, and it ends a few seconds behind the live edge. Technique first
     // shipped by Purple AdBlock (F-62, 2026-12-11); this is an independent implementation.
-    // All three functions are serialized into the worker blob: they may use only blob globals.
+    // Every function here is serialized into the worker blob: they may use only blob globals.
     function archiveWindow(text, url, base, next, newest, size) {
         // The archive's newest `size` segments as a live-looking playlist. `base`: the number the
         // archive's segment 0 has for the player (null on first use: the window then starts at
@@ -4067,6 +4108,55 @@ twitch-videoad.js text/javascript
             return null;
         }
     }
+    function archiveResolutionFor(streamInfo, currentResolution) {
+        // Which of the recording's qualities to play. After each restart the player starts on its
+        // lowest rung and climbs, which on 10s segments is about 10s of low quality. 'sticky'
+        // answers every rung with the quality that was playing before the break instead (the
+        // top one when the break is at page open, before the player has settled), and keeps it
+        // for the whole break. 'follow' gives whatever rung the player asks for.
+        if (ArchiveQuality !== 'sticky' || !currentResolution) { return currentResolution; }
+        if (streamInfo.ArchiveResolution) { return streamInfo.ArchiveResolution; }
+        const family = videoCodecFamily(currentResolution.Codecs);
+        let pick = streamInfo.ArchiveCleanPolls >= 6 ? streamInfo.ArchiveLastResolution : null;
+        if (!pick) {
+            let bestArea = -1;
+            const list = streamInfo.ResolutionList || [];
+            for (let i = 0; i < list.length; i++) {
+                if (videoCodecFamily(list[i].Codecs) !== family) { continue; }// never a codec the player is not on
+                const size = String(list[i].Resolution || '').split('x').map(Number);
+                const area = (size[0] || 0) * (size[1] || 0);
+                if (area > bestArea) { bestArea = area; pick = list[i]; }
+            }
+        }
+        if (!pick || videoCodecFamily(pick.Codecs) !== family) { pick = currentResolution; }
+        streamInfo.ArchiveResolution = pick;
+        return pick;
+    }
+    function archiveEnter(streamInfo, note) {
+        // The first poll of a break answered from the recording. It runs behind the live edge and
+        // its segments do not end where the player's last one did, so a player that has already
+        // been given a playlist is restarted (pause and play) onto it.
+        if (streamInfo.ArchiveServing) { return; }
+        streamInfo.ArchiveServing = true;
+        streamInfo.ArchiveStartedAt = Date.now();
+        const restart = streamInfo.PollsServed > 0 && ArchiveRestart === 'both';
+        const quality = streamInfo.ArchiveResolution ? ', quality ' + streamInfo.ArchiveResolution.Resolution : '';
+        console.log('[AD DEBUG] Blocking' + (streamInfo.IsMidroll ? ' midroll ' : ' ') + 'ads (archive) — serving the live recording: ' + note + quality
+            + (streamInfo.AdBreakStartedAt ? ', ' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break' : '')
+            + (restart ? ', restarting the player onto it' : streamInfo.PollsServed > 0 ? ', no restart (ArchiveRestart = ' + ArchiveRestart + ')' : ', the player starts on it'));
+        if (restart) { postMessage({ key: 'PauseResumePlayer' }); }
+    }
+    function archiveLeave(streamInfo, why, restart) {
+        // The player stops being given the recording. True when it was on it.
+        if (!streamInfo.ArchiveServing) { return false; }
+        streamInfo.ArchiveServing = false;
+        streamInfo.ArchiveResolution = null;
+        if (streamInfo.Archive) { streamInfo.Archive.base = null; streamInfo.Archive.newest = null; }
+        const doRestart = restart && ArchiveRestart !== 'none';
+        console.log('[AD DEBUG] Archive: ' + why + ' after ' + ((Date.now() - streamInfo.ArchiveStartedAt) / 1000).toFixed(1) + 's on the recording' + (doRestart ? ' — restarting the player' : ''));
+        if (doRestart) { postMessage({ key: 'PauseResumePlayer' }); }
+        return true;
+    }
     function parseAttributes(str) {
         if (!str) return {};
         // Normalize: always pass only attribute section
@@ -4094,7 +4184,8 @@ twitch-videoad.js text/javascript
     // request and the usher URL so both agree, which is how that measurement was taken.
     // Serialized into the worker blob — must not reference outer-scope variables.
     function parseBackupCandidate(candidate) {
-        const raw = String(candidate || '');
+        const signedIn = String(candidate || '').endsWith('@login');
+        const raw = String(candidate || '').replace(/@login$/, '');
         let playerType = raw;
         let platform = raw === 'autoplay' ? 'android' : 'web';
         const dash = raw.lastIndexOf('-');
@@ -4105,7 +4196,7 @@ twitch-videoad.js text/javascript
                 playerType = raw.slice(0, dash);
             }
         }
-        return { playerType: playerType, platform: platform, hasPlatformSuffix: playerType !== raw };
+        return { playerType: playerType, platform: platform, hasPlatformSuffix: playerType !== raw, signedIn: signedIn };
     }
     function getAccessToken(channelName, candidate) {
         // The caller passes the full candidate (which keeps its own lockout key and log
@@ -4130,7 +4221,7 @@ twitch-videoad.js text/javascript
                 }
             }
         };
-        return gqlRequest(body, BackupTokensSignedOut === true);
+        return gqlRequest(body, BackupTokensSignedOut === true && !parsed.signedIn);
     }
     // Send a GQL request to Twitch via the main thread (workers can't make credentialed requests)
     function gqlRequest(body, signedOut) {
@@ -6570,14 +6661,17 @@ twitch-videoad.js text/javascript
             console.log('[AD DEBUG] Background resume DISABLED via localStorage — a hidden-tab pause during ads stays paused until tab focus (A/B isolation)');
         }
         const lsArchiveFallback = localStorage.getItem('twitchAdSolutions_archiveFallback');
-        if (lsArchiveFallback === 'off' || lsArchiveFallback === 'first') {
+        if (lsArchiveFallback === 'off' || lsArchiveFallback === 'first' || lsArchiveFallback === 'last') {
             ArchiveFallback = lsArchiveFallback;
         } else if (lsArchiveFallback !== null) {
-            console.log('[AD DEBUG] twitchAdSolutions_archiveFallback is set to ' + JSON.stringify(lsArchiveFallback) + ' — ignored; use first or off');
+            console.log('[AD DEBUG] twitchAdSolutions_archiveFallback is set to ' + JSON.stringify(lsArchiveFallback) + ' — ignored; use last, first or off');
         }
         const lsArchiveRestart = localStorage.getItem('twitchAdSolutions_archiveRestart');
         if (lsArchiveRestart === 'both' || lsArchiveRestart === 'exit' || lsArchiveRestart === 'none') { ArchiveRestart = lsArchiveRestart; }
-        console.log('[AD DEBUG] Config: ArchiveFallback = ' + ArchiveFallback + ', ArchiveRestart = ' + ArchiveRestart);
+        const lsArchiveQuality = localStorage.getItem('twitchAdSolutions_archiveQuality');
+        if (lsArchiveQuality === 'sticky' || lsArchiveQuality === 'follow') { ArchiveQuality = lsArchiveQuality; }
+        if (localStorage.getItem('twitchAdSolutions_signedInMobileBackups') === 'false') { SignedInMobileBackups = false; }
+        console.log('[AD DEBUG] Config: ArchiveFallback = ' + ArchiveFallback + ', ArchiveRestart = ' + ArchiveRestart + ', ArchiveQuality = ' + ArchiveQuality + ', SignedInMobileBackups = ' + SignedInMobileBackups);
         const lsBackupTokensSignedOut = localStorage.getItem('twitchAdSolutions_backupTokensSignedOut');
         // Default on since 68.5.126 / 715.0.87. Only the exact string 'false' turns it off; 'true' (the old
         // opt-in) is accepted silently, and anything else is reported and leaves it on.

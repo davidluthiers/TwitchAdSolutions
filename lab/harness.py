@@ -3,7 +3,7 @@
 Usage:
   python lab/harness.py <work-dir> --variant=NAME[,NAME...] [--channels=a,b,c | --auto=N]
                         [--seconds=75] [--rounds=1] [--ls=key=value,...] [--shots=5]
-                        [--simulate=DEPTH,START_S,LENGTH_S]
+                        [--simulate=DEPTH@SECONDS,...]      e.g. 99@25,1@45,0@65
 
 Starts a separate, muted, headless Firefox on a throwaway profile (the owner's
 own Firefox and profile are not touched), optionally with the script under test
@@ -296,10 +296,11 @@ class Browser:
         return out[:n]
 
     def trial(self, channel, seconds, out_dir, ls=None, shots=5, simulate=None):
-        """simulate: (depth, start_s, length_s) calls the script's own simulateAds(depth)
-        at start_s and simulateAds(0) length_s later: a fake break on a real stream, in
-        which the main playlist counts as ad-laden and backup type number `depth` is the
-        first one accepted. It exercises the swap to a backup and back, not Twitch's ads."""
+        """simulate: [(depth, at_s), ...] calls the script's own simulateAds(depth) at each
+        time: a fake break on a real stream. Depth 1 and up: the main playlist counts as
+        ad-laden and backup type number `depth` is the first one accepted. 90 and up (our
+        build): every backup counts as ad-laden. 0 ends the break. It exercises the moves
+        between sources, not Twitch's ads."""
         os.makedirs(out_dir, exist_ok=True)
         m = self.m
         if ls:
@@ -326,8 +327,8 @@ class Browser:
                 s["wall"] = round(now, 2)
                 samples.append(s)
             out_lines += [(now, l) for l in self.read_stdout()]
-            if simulate and ((sim_state == 0 and now >= simulate[1]) or (sim_state == 1 and now >= simulate[1] + simulate[2])):
-                depth = simulate[0] if sim_state == 0 else 0
+            if simulate and sim_state < len(simulate) and now >= simulate[sim_state][1]:
+                depth = simulate[sim_state][0]
                 try:
                     ok = m.script("const w = window.wrappedJSObject; if (typeof w.simulateAds !== 'function') return false; w.simulateAds(arguments[0]); return true;", depth)
                 except RuntimeError as e:
@@ -439,9 +440,9 @@ def analyse(samples, rec):
     }
     out["events"] = rec.get("events", [])
     ev = [e["wall"] for e in out["events"]]
-    if len(ev) == 2:
+    if len(ev) >= 2:
         # Viewer-facing cost of the fake break: time without a moving picture from its start to 25s past its end.
-        lo, hi = ev[0], ev[1] + 25
+        lo, hi = ev[0], ev[-1] + 25
         win = [s for s in samples if lo <= s["wall"] <= hi]
         still = 0
         for a, b in zip(win, win[1:]):
@@ -449,6 +450,14 @@ def analyse(samples, rec):
                 still += 1
         out["sim_still_s"] = round(still * step, 1)
         out["sim_heights"] = sorted({s.get("h", 0) for s in win})
+        # Seconds at each picture height in that window, and how far the buffer ran ahead
+        # of the playhead (a live-edge player keeps 1 to 4s; on the recording it is 10 to 20s).
+        hs = {}
+        for s in win:
+            hs[s.get("h", 0)] = hs.get(s.get("h", 0), 0) + step
+        out["sim_height_s"] = {str(h): round(n, 1) for h, n in sorted(hs.items())}
+        ahead = [round(s["buf"] - s["t"], 1) for s in win if s.get("t") is not None]
+        out["sim_buffer_ahead"] = {"at_end": ahead[-1] if ahead else None, "max": max(ahead) if ahead else None}
     return out
 
 
@@ -463,9 +472,7 @@ def main():
     rounds = int(opt.get("rounds", 1))
     shots = float(opt.get("shots", 5))
     ls = dict(p.split("=", 1) for p in opt["ls"].split(",")) if opt.get("ls") else None
-    simulate = tuple(float(x) for x in opt["simulate"].split(",")) if opt.get("simulate") else None
-    if simulate:
-        simulate = (int(simulate[0]), simulate[1], simulate[2])
+    simulate = [(int(p.split("@")[0]), float(p.split("@")[1])) for p in opt["simulate"].split(",")] if opt.get("simulate") else None
     run_dir = os.path.join(work, time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(run_dir, exist_ok=True)
 

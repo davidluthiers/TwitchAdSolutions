@@ -25,7 +25,7 @@ function checkAsync(name, body) {
 function load(scope) {
     // The archive functions with the blob globals they use supplied by the test.
     const names = Object.keys(scope);
-    return new Function(...names, src + '\nreturn { archiveWindow, archiveLookup, getArchivePlaylist };')(...names.map((n) => scope[n]));
+    return new Function(...names, src + '\nreturn { archiveWindow, archiveLookup, getArchivePlaylist, archiveResolutionFor, archiveEnter, archiveLeave };')(...names.map((n) => scope[n]));
 }
 
 function tsPlaylist(n, opts) {
@@ -167,9 +167,71 @@ checkAsync('a playlist that answers 404 drops the recording', async () => {
     assert.strictEqual(s.streamInfo.Archive.state, 'none');
 });
 
+// Quality kept on the recording, and the moves onto and off it.
+const family = (c) => (/avc1/.test(c || '') ? 'avc' : /hev1|hvc1/.test(c || '') ? 'hevc' : 'unknown');
+const R = (res, codecs) => ({ Resolution: res, FrameRate: 60, Codecs: codecs || 'avc1.4D401F,mp4a.40.2' });
+function qualityScope(quality) {
+    const posted = [];
+    const log = [];
+    const fns = load({ console: { log: (m) => log.push(m) }, videoCodecFamily: family, ArchiveQuality: quality, ArchiveRestart: 'both', postMessage: (m) => posted.push(m) });
+    return { fns, posted, log };
+}
+check('sticky quality: the pre-break quality, kept for the whole stay', () => {
+    const { fns } = qualityScope('sticky');
+    const si = { ArchiveResolution: null, ArchiveLastResolution: R('1280x720'), ArchiveCleanPolls: 40, ResolutionList: [R('1920x1080'), R('1280x720'), R('640x360')] };
+    assert.strictEqual(fns.archiveResolutionFor(si, R('640x360')).Resolution, '1280x720');
+    si.ArchiveLastResolution = R('640x360');// the player restarts on its lowest rung: must not follow it
+    assert.strictEqual(fns.archiveResolutionFor(si, R('640x360')).Resolution, '1280x720');
+});
+check('sticky quality at page open: the top variant of the playing codec', () => {
+    const { fns } = qualityScope('sticky');
+    const si = { ArchiveResolution: null, ArchiveLastResolution: R('640x360'), ArchiveCleanPolls: 2, ResolutionList: [R('2560x1440', 'hev1.1.6.L150,mp4a.40.2'), R('1920x1080'), R('640x360')] };
+    assert.strictEqual(fns.archiveResolutionFor(si, R('640x360')).Resolution, '1920x1080');
+});
+check('follow quality gives the rung asked for', () => {
+    const { fns } = qualityScope('follow');
+    const si = { ArchiveResolution: null, ArchiveLastResolution: R('1920x1080'), ArchiveCleanPolls: 40, ResolutionList: [R('1920x1080'), R('640x360')] };
+    assert.strictEqual(fns.archiveResolutionFor(si, R('640x360')).Resolution, '640x360');
+    assert.strictEqual(si.ArchiveResolution, null);
+});
+check('entering restarts a player that has been fed, and only once', () => {
+    const a = qualityScope('sticky');
+    const si = { ArchiveServing: false, PollsServed: 12, IsMidroll: true, AdBreakStartedAt: Date.now() - 1500, ArchiveResolution: R('1280x720') };
+    a.fns.archiveEnter(si, 'test');
+    a.fns.archiveEnter(si, 'test');
+    assert.strictEqual(si.ArchiveServing, true);
+    assert.deepStrictEqual(a.posted, [{ key: 'PauseResumePlayer' }]);
+    assert.ok(a.log.length === 1 && a.log[0].includes('restarting the player onto it') && a.log[0].includes('quality 1280x720'));
+    const b = qualityScope('sticky');
+    b.fns.archiveEnter({ ArchiveServing: false, PollsServed: 0 }, 'test');// a break at page open: the player starts on it
+    assert.deepStrictEqual(b.posted, []);
+});
+check('leaving clears the stay and restarts only when asked', () => {
+    const a = qualityScope('sticky');
+    assert.strictEqual(a.fns.archiveLeave({ ArchiveServing: false }, 'x', true), false);
+    assert.deepStrictEqual(a.posted, []);
+    const si = { ArchiveServing: true, ArchiveStartedAt: Date.now() - 5000, ArchiveResolution: R('1280x720'), Archive: { base: 97, newest: 101 } };
+    assert.strictEqual(a.fns.archiveLeave(si, 'break over', true), true);
+    assert.ok(si.ArchiveServing === false && si.ArchiveResolution === null && si.Archive.base === null && si.Archive.newest === null);
+    assert.deepStrictEqual(a.posted, [{ key: 'PauseResumePlayer' }]);
+    const b = qualityScope('sticky');
+    b.fns.archiveLeave({ ArchiveServing: true, ArchiveStartedAt: Date.now() }, 'lost', false);
+    assert.deepStrictEqual(b.posted, []);
+});
+
 // The built script.
+check('live sources come first, and the search leaves the playlist path while on the recording', () => {
+    assert.ok(built.includes("scope.ArchiveFallback = 'last';"), 'default order');
+    assert.ok(built.includes('const archiveShadow = arguments[3] === true;'));
+    assert.ok(built.includes('processM3U8(url, archiveMainText, realFetch, true)'), 'background search');
+    const before = built.indexOf("if (archiveUsable && ArchiveFallback === 'last' && streamInfo.IsShowingAd) {");
+    const strip = built.indexOf('const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8;');
+    assert.ok(before > 0 && before < strip, 'the recording is chosen before ad segments are blanked');
+    assert.ok(built.includes("playerTypesToTry.unshift('site-android@login', 'site-ios@login');"));
+    assert.ok(built.includes('return gqlRequest(body, BackupTokensSignedOut === true && !parsed.signedIn);'));
+});
 check('every archive function is serialized into the worker blob', () => {
-    for (const name of ['archiveWindow', 'archiveLookup', 'getArchivePlaylist']) {
+    for (const name of ['archiveWindow', 'archiveLookup', 'getArchivePlaylist', 'archiveResolutionFor', 'archiveEnter', 'archiveLeave']) {
         assert.ok(built.includes('${' + name + '.toString()}'), name + ' missing from the blob list');
         assert.ok(built.includes('    function ' + name + '(') || built.includes('    async function ' + name + '('), name + ' not defined');
     }

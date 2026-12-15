@@ -3,7 +3,7 @@
     // while the broadcast runs. Its playlist lists no stitched ad, its segments carry the live
     // stream's timestamps, and it ends a few seconds behind the live edge. Technique first
     // shipped by Purple AdBlock (F-62, 2026-12-11); this is an independent implementation.
-    // All three functions are serialized into the worker blob: they may use only blob globals.
+    // Every function here is serialized into the worker blob: they may use only blob globals.
     function archiveWindow(text, url, base, next, newest, size) {
         // The archive's newest `size` segments as a live-looking playlist. `base`: the number the
         // archive's segment 0 has for the player (null on first use: the window then starts at
@@ -243,4 +243,53 @@
             console.log('[AD DEBUG] Archive: could not build the playlist (' + (err && err.message ? err.message : err) + ') — using the backup search');
             return null;
         }
+    }
+    function archiveResolutionFor(streamInfo, currentResolution) {
+        // Which of the recording's qualities to play. After each restart the player starts on its
+        // lowest rung and climbs, which on 10s segments is about 10s of low quality. 'sticky'
+        // answers every rung with the quality that was playing before the break instead (the
+        // top one when the break is at page open, before the player has settled), and keeps it
+        // for the whole break. 'follow' gives whatever rung the player asks for.
+        if (ArchiveQuality !== 'sticky' || !currentResolution) { return currentResolution; }
+        if (streamInfo.ArchiveResolution) { return streamInfo.ArchiveResolution; }
+        const family = videoCodecFamily(currentResolution.Codecs);
+        let pick = streamInfo.ArchiveCleanPolls >= 6 ? streamInfo.ArchiveLastResolution : null;
+        if (!pick) {
+            let bestArea = -1;
+            const list = streamInfo.ResolutionList || [];
+            for (let i = 0; i < list.length; i++) {
+                if (videoCodecFamily(list[i].Codecs) !== family) { continue; }// never a codec the player is not on
+                const size = String(list[i].Resolution || '').split('x').map(Number);
+                const area = (size[0] || 0) * (size[1] || 0);
+                if (area > bestArea) { bestArea = area; pick = list[i]; }
+            }
+        }
+        if (!pick || videoCodecFamily(pick.Codecs) !== family) { pick = currentResolution; }
+        streamInfo.ArchiveResolution = pick;
+        return pick;
+    }
+    function archiveEnter(streamInfo, note) {
+        // The first poll of a break answered from the recording. It runs behind the live edge and
+        // its segments do not end where the player's last one did, so a player that has already
+        // been given a playlist is restarted (pause and play) onto it.
+        if (streamInfo.ArchiveServing) { return; }
+        streamInfo.ArchiveServing = true;
+        streamInfo.ArchiveStartedAt = Date.now();
+        const restart = streamInfo.PollsServed > 0 && ArchiveRestart === 'both';
+        const quality = streamInfo.ArchiveResolution ? ', quality ' + streamInfo.ArchiveResolution.Resolution : '';
+        console.log('[AD DEBUG] Blocking' + (streamInfo.IsMidroll ? ' midroll ' : ' ') + 'ads (archive) — serving the live recording: ' + note + quality
+            + (streamInfo.AdBreakStartedAt ? ', ' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break' : '')
+            + (restart ? ', restarting the player onto it' : streamInfo.PollsServed > 0 ? ', no restart (ArchiveRestart = ' + ArchiveRestart + ')' : ', the player starts on it'));
+        if (restart) { postMessage({ key: 'PauseResumePlayer' }); }
+    }
+    function archiveLeave(streamInfo, why, restart) {
+        // The player stops being given the recording. True when it was on it.
+        if (!streamInfo.ArchiveServing) { return false; }
+        streamInfo.ArchiveServing = false;
+        streamInfo.ArchiveResolution = null;
+        if (streamInfo.Archive) { streamInfo.Archive.base = null; streamInfo.Archive.newest = null; }
+        const doRestart = restart && ArchiveRestart !== 'none';
+        console.log('[AD DEBUG] Archive: ' + why + ' after ' + ((Date.now() - streamInfo.ArchiveStartedAt) / 1000).toFixed(1) + 's on the recording' + (doRestart ? ' — restarting the player' : ''));
+        if (doRestart) { postMessage({ key: 'PauseResumePlayer' }); }
+        return true;
     }
